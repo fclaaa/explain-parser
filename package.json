@@ -1,0 +1,58 @@
+{
+  "name": "explain-parser",
+  "version": "1.0.0",
+  "description": "SQL 执行计划解析器 — 支持 Hive / MySQL / StarRocks / Doris",
+  "main": "src/main/main.js",
+  "scripts": {
+    "start": "electron .",
+    "build:python": "pyinstaller --onefile --name explain-parser-engine src/python/parser.py",
+    "build:linux": "electron-builder --linux AppImage",
+    "build:mac": "electron-builder --mac dmg",
+    "build:win": "electron-builder --win nsis",
+    "build:all": "electron-builder --linux AppImage --mac dmg --win nsis"
+  },
+  "build": {
+    "appId": "com.fclaaa.explain-parser",
+    "productName": "Explain Parser",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "src/**/*",
+      "dist/**/*",
+      "python-engine/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "python-engine/",
+        "to": "python-engine/",
+        "filter": ["**/*"]
+      }
+    ],
+    "linux": {
+      "target": ["AppImage"],
+      "category": "Development",
+      "icon": "assets/icon.png"
+    },
+    "mac": {
+      "target": ["dmg"],
+      "category": "public.app-category.developer-tools",
+      "icon": "assets/icon.icns"
+    },
+    "win": {
+      "target": ["nsis"],
+      "icon": "assets/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  },
+  "devDependencies": {
+    "electron": "^30.0.0",
+    "electron-builder": "^24.0.0"
+  },
+  "dependencies": {},
+  "author": "fclaaa",
+  "license": "MIT"
+}

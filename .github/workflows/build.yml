@@ -1,0 +1,126 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-python-engine:
+    name: Build Python engine (${{ matrix.os }})
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: explain-parser-engine-linux
+          - os: macos-latest
+            artifact: explain-parser-engine-macos
+          - os: windows-latest
+            artifact: explain-parser-engine-win.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install PyInstaller
+        run: pip install pyinstaller
+
+      - name: Build standalone engine
+        run: pyinstaller --onefile --name explain-parser-engine src/python/parser.py
+
+      - name: Upload engine artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/explain-parser-engine${{ matrix.os == 'windows-latest' && '.exe' || '' }}
+
+  build-electron:
+    name: Build Electron app (${{ matrix.os }})
+    needs: build-python-engine
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux
+            ext: AppImage
+          - os: macos-latest
+            target: mac
+            ext: dmg
+          - os: windows-latest
+            target: win
+            ext: exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Download Python engine
+        uses: actions/download-artifact@v4
+        with:
+          name: explain-parser-engine-${{ matrix.target == 'linux' && 'linux' || matrix.target == 'mac' && 'macos' || 'win' }}
+          path: python-engine/
+
+      - name: Rename engine binary
+        shell: bash
+        run: |
+          mkdir -p python-engine
+          if [ -f python-engine/explain-parser-engine.exe ]; then
+            mv python-engine/explain-parser-engine.exe python-engine/explain-parser-engine
+          fi
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build Electron app
+        run: npx electron-builder --${{ matrix.target }} --${{ matrix.ext == 'dmg' && 'dmg' || matrix.ext == 'exe' && 'nsis' || 'AppImage' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: explain-parser-${{ matrix.target }}
+          path: release/*.${{ matrix.ext == 'dmg' && 'dmg' || matrix.ext == 'exe' && 'exe' || 'AppImage' }}
+
+  release:
+    name: Create Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-electron
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: installers
+
+      - name: Generate release body
+        run: |
+          echo "## Explain Parser" > release-body.md
+          echo "" >> release-body.md
+          echo "SQL 执行计划解析桌面工具" >> release-body.md
+          echo "" >> release-body.md
+          echo "### 安装说明" >> release-body.md
+          echo "- **macOS**: 下载 .dmg 并安装" >> release-body.md
+          echo "- **Windows**: 下载 .exe 并安装" >> release-body.md
+          echo "- **Linux**: 下载 .AppImage 并赋予执行权限" >> release-body.md
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v1
+        with:
+          body_path: release-body.md
+          files: |
+            installers/**/*.dmg
+            installers/**/*.exe
+            installers/**/*.AppImage

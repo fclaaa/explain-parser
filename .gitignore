@@ -1,0 +1,7 @@
+node_modules/
+dist/
+release/
+python-engine/
+*.egg-info/
+.DS_Store
+*.log

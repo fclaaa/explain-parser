@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Explain Parser</title>
+<style>
+/* ─── 全局 ─── */
+:root {
+  --bg: #0d1117;
+  --bg-card: #161b22;
+  --bg-input: #0d1117;
+  --border: #30363d;
+  --text: #e6edf3;
+  --text-dim: #8b949e;
+  --accent: #58a6ff;
+  --green: #3fb950;
+  --yellow: #d29922;
+  --red: #f85149;
+  --purple: #bc8cff;
+  --orange: #d47620;
+  --font: 'SF Mono', 'Cascadia Code', 'Fira Code', monospace;
+}
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  height: 100vh;
+  overflow: hidden;
+}
+
+/* ─── 布局 ─── */
+.app { display: flex; flex-direction: column; height: 100vh; }
+.toolbar {
+  display: flex; align-items: center; gap: 8px;
+  padding: 8px 16px;
+  background: var(--bg-card);
+  border-bottom: 1px solid var(--border);
+  -webkit-app-region: drag;
+}
+.toolbar-title { font-size: 14px; font-weight: 600; color: var(--text); }
+.toolbar-spacer { flex: 1; }
+.toolbar-btn {
+  -webkit-app-region: no-drag;
+  background: transparent; border: 1px solid var(--border);
+  color: var(--text-dim); padding: 4px 12px; border-radius: 6px;
+  font-size: 12px; cursor: pointer;
+}
+.toolbar-btn:hover { background: var(--border); color: var(--text); }
+
+.main { display: flex; flex: 1; overflow: hidden; }
+
+/* ─── 左侧输入 ─── */
+.input-panel {
+  width: 380px; min-width: 280px;
+  display: flex; flex-direction: column;
+  border-right: 1px solid var(--border);
+}
+.input-header {
+  padding: 12px 16px;
+  font-size: 12px; color: var(--text-dim);
+  border-bottom: 1px solid var(--border);
+  display: flex; justify-content: space-between; align-items: center;
+}
+.input-header label { font-weight: 600; color: var(--text); }
+.input-actions { display: flex; gap: 4px; }
+.editor-wrap {
+  flex: 1; position: relative;
+  background: var(--bg-input);
+}
+#input-area {
+  width: 100%; height: 100%;
+  background: transparent; border: none; outline: none;
+  color: var(--text); font-family: var(--font); font-size: 13px;
+  line-height: 1.6; padding: 16px; resize: none; tab-size: 2;
+}
+#input-area::placeholder { color: var(--text-dim); opacity: 0.5; }
+.parse-btn-wrap {
+  padding: 12px 16px;
+  background: var(--bg-card);
+  border-top: 1px solid var(--border);
+}
+#parse-btn {
+  width: 100%;
+  padding: 10px;
+  background: linear-gradient(135deg, #238636, #2ea043);
+  border: none; border-radius: 6px;
+  color: #fff; font-size: 14px; font-weight: 600;
+  cursor: pointer; letter-spacing: 1px;
+}
+#parse-btn:hover { filter: brightness(1.2); }
+#parse-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* ─── 右侧结果 ─── */
+.result-panel {
+  flex: 1; display: flex; flex-direction: column;
+  background: var(--bg);
+}
+.result-tabs {
+  display: flex; gap: 0;
+  background: var(--bg-card);
+  border-bottom: 1px solid var(--border);
+  padding: 0 12px;
+}
+.tab {
+  padding: 10px 16px;
+  font-size: 12px; color: var(--text-dim);
+  cursor: pointer; border-bottom: 2px solid transparent;
+  transition: all 0.15s;
+}
+.tab:hover { color: var(--text); }
+.tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+.result-output {
+  flex: 1; overflow: auto;
+  padding: 16px;
+  font-family: var(--font); font-size: 13px; line-height: 1.7;
+  white-space: pre-wrap;
+}
+.result-empty {
+  display: flex; flex-direction: column;
+  align-items: center; justify-content: center;
+  height: 100%; color: var(--text-dim);
+  font-size: 14px; gap: 12px;
+}
+.result-empty .icon { font-size: 40px; opacity: 0.3; }
+
+/* ─── 状态栏 ─── */
+.statusbar {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 4px 16px;
+  background: var(--bg-card);
+  border-top: 1px solid var(--border);
+  font-size: 11px; color: var(--text-dim);
+}
+.statusbar .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+.dot.idle { background: var(--text-dim); }
+.dot.working { background: var(--yellow); animation: pulse 0.8s infinite; }
+.dot.ok { background: var(--green); }
+.dot.error { background: var(--red); }
+@keyframes pulse { 50% { opacity: 0.4; } }
+
+/* ─── 滚动条 ─── */
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: var(--text-dim); }
+</style>
+</head>
+<body>
+
+<div class="app">
+  <!-- 工具栏 -->
+  <div class="toolbar">
+    <span class="toolbar-title">📊 Explain Parser</span>
+    <span class="toolbar-spacer"></span>
+    <button class="toolbar-btn" onclick="openFile()">📂 打开文件</button>
+    <button class="toolbar-btn" onclick="saveResult()">💾 保存</button>
+  </div>
+
+  <!-- 主区域 -->
+  <div class="main">
+    <!-- 输入区 -->
+    <div class="input-panel">
+      <div class="input-header">
+        <label>EXPLAIN 输入</label>
+        <span id="line-count" style="font-size:11px;">0 行</span>
+      </div>
+      <div class="editor-wrap">
+        <textarea id="input-area"
+          placeholder="在此粘贴 EXPLAIN 输出...&#10;&#10;支持格式:&#10;· Hive EXPLAIN&#10;· MySQL EXPLAIN&#10;· MySQL FORMAT=JSON / TREE&#10;· StarRocks EXPLAIN&#10;· Doris EXPLAIN"
+          spellcheck="false"
+          oninput="updateLineCount()"
+        ></textarea>
+      </div>
+      <div class="parse-btn-wrap">
+        <button id="parse-btn" onclick="parse()">🔍 解 析</button>
+      </div>
+    </div>
+
+    <!-- 结果区 -->
+    <div class="result-panel">
+      <div class="result-tabs">
+        <div class="tab active" data-tab="analysis" onclick="switchTab('analysis')">📋 分析结果</div>
+        <div class="tab" data-tab="raw" onclick="switchTab('raw')">📄 原始</div>
+      </div>
+      <div class="result-output" id="result-output">
+        <div class="result-empty" id="empty-hint">
+          <div class="icon">⎔</div>
+          <div>粘贴 EXPLAIN 输出后点击解析</div>
+          <div style="font-size:12px;">支持 Hive · MySQL · StarRocks · Doris</div>
+        </div>
+        <div id="analysis-content" style="display:none;"></div>
+        <div id="raw-content" style="display:none;"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 状态栏 -->
+  <div class="statusbar">
+    <span><span class="dot idle" id="status-dot"></span><span id="status-text">就绪</span></span>
+    <span id="engine-info">引擎: Python</span>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
