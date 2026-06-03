@@ -11,20 +11,23 @@ permissions:
   contents: write
 
 jobs:
-  build-python-engine:
-    name: Build Python engine (${{ matrix.os }})
+  build:
+    name: Build (${{ matrix.os }})
     strategy:
       matrix:
         include:
           - os: ubuntu-latest
-            artifact: explain-parser-engine-linux
-            engine_name: explain-parser-engine
+            target: linux
+            ext: AppImage
+            build_cmd: npx electron-builder --linux --config.linux.target=AppImage
           - os: macos-latest
-            artifact: explain-parser-engine-macos
-            engine_name: explain-parser-engine
+            target: mac
+            ext: dmg
+            build_cmd: npx electron-builder --mac --config.mac.target=dmg --config.mac.identity=null
           - os: windows-latest
-            artifact: explain-parser-engine-win
-            engine_name: explain-parser-engine.exe
+            target: win
+            ext: exe
+            build_cmd: npx electron-builder --win --config.win.target=nsis
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -33,40 +36,6 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-
-      - name: Install PyInstaller
-        run: pip install pyinstaller
-
-      - name: Build standalone engine
-        run: pyinstaller --onefile --name explain-parser-engine src/python/parser.py
-
-      - name: Upload engine artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.engine_name }}
-
-  build-electron:
-    name: Build Electron app (${{ matrix.os }})
-    needs: build-python-engine
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: linux
-            ext: AppImage
-            engine_artifact: explain-parser-engine-linux
-          - os: macos-latest
-            target: mac
-            ext: dmg
-            engine_artifact: explain-parser-engine-macos
-          - os: windows-latest
-            target: win
-            ext: exe
-            engine_artifact: explain-parser-engine-win
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -77,62 +46,61 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libfuse2 libxtst-dev libxkbcommon-x11-0
+          sudo apt-get install -y -qq libfuse2
 
-      - name: Download Python engine
-        uses: actions/download-artifact@v4
-        with:
-          name: ${{ matrix.engine_artifact }}
-          path: python-engine/
+      - name: Install Python dependencies & build engine
+        run: |
+          pip install pyinstaller
+          pyinstaller --onefile --name explain-parser-engine src/python/parser.py
 
-      - name: Make engine executable (Linux/macOS)
-        if: matrix.os != 'windows-latest'
-        run: chmod +x python-engine/explain-parser-engine
+      - name: Prepare engine for bundling
+        shell: bash
+        run: |
+          mkdir -p python-engine
+          if [ -f dist/explain-parser-engine.exe ]; then
+            cp dist/explain-parser-engine.exe python-engine/
+          else
+            cp dist/explain-parser-engine python-engine/
+          fi
+          chmod +x python-engine/explain-parser-engine 2>/dev/null || true
+          ls -la python-engine/
 
       - name: Install npm dependencies
         run: npm install
 
-      - name: Build Linux AppImage
-        if: matrix.target == 'linux'
-        run: npx electron-builder --linux AppImage
+      - name: Build Electron app
+        run: ${{ matrix.build_cmd }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CSC_IDENTITY_AUTO_DISCOVERY: false
 
-      - name: Build macOS dmg (no sign)
-        if: matrix.target == 'mac'
-        run: npx electron-builder --mac dmg --config.forceCodeSigning=false
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CSC_LINK: ''
-          CSC_KEY_PASSWORD: ''
-
-      - name: Build Windows installer
-        if: matrix.target == 'win'
-        run: npx electron-builder --win nsis
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: List release artifacts
-        run: ls -la release/ || echo "No release dir"
+      - name: List artifacts
+        run: ls -la release/ || ls -la dist/ || true
 
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
           name: explain-parser-${{ matrix.target }}
-          path: release/*
+          path: |
+            release/*.${{ matrix.ext }}
+            release/*.dmg
+            release/*.exe
+            release/*.AppImage
+          if-no-files-found: warn
 
   release:
     name: Create Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build-electron
+    needs: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: installers
 
-      - name: List all installers
-        run: find installers -type f
+      - name: List installers
+        run: |
+          find installers -type f -ls
 
       - name: Create Release
         uses: softprops/action-gh-release@v1
