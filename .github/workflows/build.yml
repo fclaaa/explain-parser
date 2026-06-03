@@ -18,10 +18,13 @@ jobs:
         include:
           - os: ubuntu-latest
             artifact: explain-parser-engine-linux
+            engine_name: explain-parser-engine
           - os: macos-latest
             artifact: explain-parser-engine-macos
+            engine_name: explain-parser-engine
           - os: windows-latest
-            artifact: explain-parser-engine-win.exe
+            artifact: explain-parser-engine-win
+            engine_name: explain-parser-engine.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -41,7 +44,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: dist/explain-parser-engine${{ matrix.os == 'windows-latest' && '.exe' || '' }}
+          path: dist/${{ matrix.engine_name }}
 
   build-electron:
     name: Build Electron app (${{ matrix.os }})
@@ -52,12 +55,15 @@ jobs:
           - os: ubuntu-latest
             target: linux
             ext: AppImage
+            engine_artifact: explain-parser-engine-linux
           - os: macos-latest
             target: mac
             ext: dmg
+            engine_artifact: explain-parser-engine-macos
           - os: windows-latest
             target: win
             ext: exe
+            engine_artifact: explain-parser-engine-win
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -67,33 +73,53 @@ jobs:
         with:
           node-version: '20'
 
+      - name: Install Linux system dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libfuse2 libxtst-dev libxkbcommon-x11-0
+
       - name: Download Python engine
         uses: actions/download-artifact@v4
         with:
-          name: explain-parser-engine-${{ matrix.target == 'linux' && 'linux' || matrix.target == 'mac' && 'macos' || 'win' }}
+          name: ${{ matrix.engine_artifact }}
           path: python-engine/
 
-      - name: Rename engine binary
-        shell: bash
-        run: |
-          mkdir -p python-engine
-          if [ -f python-engine/explain-parser-engine.exe ]; then
-            mv python-engine/explain-parser-engine.exe python-engine/explain-parser-engine
-          fi
+      - name: Make engine executable (Linux/macOS)
+        if: matrix.os != 'windows-latest'
+        run: chmod +x python-engine/explain-parser-engine
 
-      - name: Install dependencies
+      - name: Install npm dependencies
         run: npm install
 
-      - name: Build Electron app
-        run: npx electron-builder --${{ matrix.target }} --${{ matrix.ext == 'dmg' && 'dmg' || matrix.ext == 'exe' && 'nsis' || 'AppImage' }}
+      - name: Build Linux AppImage
+        if: matrix.target == 'linux'
+        run: npx electron-builder --linux AppImage
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build macOS dmg (no sign)
+        if: matrix.target == 'mac'
+        run: npx electron-builder --mac dmg --config.forceCodeSigning=false
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CSC_LINK: ''
+          CSC_KEY_PASSWORD: ''
+
+      - name: Build Windows installer
+        if: matrix.target == 'win'
+        run: npx electron-builder --win nsis
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: List release artifacts
+        run: ls -la release/ || echo "No release dir"
 
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
           name: explain-parser-${{ matrix.target }}
-          path: release/*.${{ matrix.ext == 'dmg' && 'dmg' || matrix.ext == 'exe' && 'exe' || 'AppImage' }}
+          path: release/*
 
   release:
     name: Create Release
@@ -105,22 +131,20 @@ jobs:
         with:
           path: installers
 
-      - name: Generate release body
-        run: |
-          echo "## Explain Parser" > release-body.md
-          echo "" >> release-body.md
-          echo "SQL 执行计划解析桌面工具" >> release-body.md
-          echo "" >> release-body.md
-          echo "### 安装说明" >> release-body.md
-          echo "- **macOS**: 下载 .dmg 并安装" >> release-body.md
-          echo "- **Windows**: 下载 .exe 并安装" >> release-body.md
-          echo "- **Linux**: 下载 .AppImage 并赋予执行权限" >> release-body.md
+      - name: List all installers
+        run: find installers -type f
 
       - name: Create Release
         uses: softprops/action-gh-release@v1
         with:
-          body_path: release-body.md
+          body: |
+            ## Explain Parser v${{ github.ref_name }}
+
+            SQL 执行计划解析桌面工具
+
+            ### 安装说明
+            - **macOS**: 下载 .dmg 并安装
+            - **Windows**: 下载 .exe 并安装
+            - **Linux**: 下载 .AppImage 并赋予执行权限 (`chmod +x *.AppImage`)
           files: |
-            installers/**/*.dmg
-            installers/**/*.exe
-            installers/**/*.AppImage
+            installers/**/*
