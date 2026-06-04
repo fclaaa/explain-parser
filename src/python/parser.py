@@ -28,6 +28,9 @@ def detect_engine(text):
     # MySQL tabular
     if re.search(r'\|?\s*id\s*\|?\s*select_type\s*\|?\s*table\s*\|', first, re.IGNORECASE):
         return 'mysql'
+    # Spark SQL
+    if re.search(r'==\s*(Physical|Optimized|Analyzed|Parsed)\s*(Logical|Physical)?\s*Plan\s*==', first, re.IGNORECASE):
+        return 'spark'
     # StarRocks / Doris
     full_check = text[:1500].lower()
     if re.search(r'plan\s+fragment|olap\s+scan|be_number', full_check, re.IGNORECASE):
@@ -51,6 +54,8 @@ def parse(text):
         result = parse_mysql_tree(text)
     elif engine in ('starrocks', 'doris'):
         result = parse_olap(text, engine)
+    elif engine == 'spark':
+        result = parse_spark(text)
     else:
         result = {
             'engine': 'Unknown',
@@ -314,6 +319,200 @@ def parse_olap(text, engine):
     }
 
 
+# ─── Spark SQL ───
+
+SPARK_HIGH_RISK_OPS = {
+    'CartesianProduct', 'CrossJoin', 'CollectLimit',
+}
+
+SPARK_SHUFFLE_OPS = {
+    'ShuffleExchange', 'Exchange', 'BroadcastExchange', 'ShuffledHashJoin',
+    'SortMergeJoin', 'Sort', 'HashAggregate', 'ObjectHashAggregate',
+}
+
+SPARK_JOIN_OPS = {
+    'Join', 'SortMergeJoin', 'BroadcastHashJoin', 'ShuffledHashJoin',
+    'BroadcastNestedLoopJoin',
+}
+
+SPARK_SCAN_OPS = {
+    'Scan', 'FileScan', 'DataSourceV2Relation', 'Relation',
+    'HiveTableRelation', 'JDBCRelation',
+}
+
+
+def parse_spark(text):
+    """解析 Spark SQL 执行计划"""
+    issues = []
+    all_ops = []
+    sections = []
+
+    # 按 == section == 分割
+    parts = re.split(r'(==\s+.+?\s+==)', text, flags=re.MULTILINE)
+    i = 1
+    while i < len(parts):
+        header = parts[i].strip().strip('=').strip()
+        body = parts[i + 1] if i + 1 < len(parts) else ''
+        body = body.strip()
+        i += 2
+
+        if not body:
+            continue
+
+        ops = _parse_spark_tree(body)
+        sec_issues = _analyze_spark_ops(ops, header)
+
+        sections.append({
+            'type': header,
+            'operators': [o for o in ops if o.get('name')],
+            'operator_count': len(ops),
+        })
+        all_ops.extend(ops)
+        issues.extend(sec_issues)
+
+    # 去重 issue（相同 msg 只保留一次）
+    seen = set()
+    deduped = []
+    for iss in issues:
+        if iss['msg'] not in seen:
+            seen.add(iss['msg'])
+            deduped.append(iss)
+    issues = deduped
+
+    # 统计操作符频次
+    op_counts = defaultdict(int)
+    for op in all_ops:
+        if op.get('name'):
+            op_counts[op['name']] += 1
+
+    shuffle_count = sum(op_counts.get(op, 0) for op in SPARK_SHUFFLE_OPS)
+    join_count = sum(op_counts.get(op, 0) for op in SPARK_JOIN_OPS)
+    scan_count = sum(op_counts.get(op, 0) for op in SPARK_SCAN_OPS)
+
+    return {
+        'engine': 'SPARK',
+        'sections': sections,
+        'operators': [{'name': n, 'count': c} for n, c in sorted(op_counts.items(), key=lambda x: -x[1])],
+        'issues': issues,
+        'summary': {
+            'sections': len(sections),
+            'operators': len(all_ops),
+            'shuffles': shuffle_count,
+            'joins': join_count,
+            'scans': scan_count,
+            'issues_count': len(issues),
+        }
+    }
+
+
+def _parse_spark_tree(body):
+    """解析 Spark 树形结构算子"""
+    operators = []
+    for line in body.split('\n'):
+        raw = line.rstrip()
+        stripped = raw.strip()
+        if not stripped:
+            continue
+
+        # 计算缩进深度（按2字符一级）
+        display = raw.replace('\t', '  ')
+        indent_chars = len(display) - len(display.lstrip())
+        depth = indent_chars // 2
+
+        # 去除树形符号：+-  :-  :  +-  :  :-
+        clean = re.sub(r'^[\s:+\-|]+', '', stripped)
+        # 去除 WholeStageCodegen 标记 *(N)
+        clean = re.sub(r'^\*\(\d+\)\s*', '', clean)
+
+        # 尝试提取 操作符名 (节点ID)
+        m = re.match(r'(\w+)\s*\((\d+)\)', clean)
+        op = {'depth': depth, 'line': stripped}
+        if m:
+            op['name'] = m.group(1)
+            op['id'] = int(m.group(2))
+            op['detail'] = clean[m.end():].strip()
+        else:
+            # 没有 ID 的节点（如 Relation, Union 的详细信息行）
+            name_match = re.match(r'(\w+)', clean)
+            op['name'] = name_match.group(1) if name_match else clean[:20]
+            op['detail'] = clean[len(op['name']):].strip()
+
+        operators.append(op)
+
+    return operators
+
+
+def _analyze_spark_ops(ops, section_name):
+    """检测 Spark 执行计划问题"""
+    issues = []
+
+    # 收集各级算子
+    names = [o.get('name', '') for o in ops]
+    details = [o.get('detail', '') for o in ops]
+
+    # 1. 高危算子
+    for op in ops:
+        if op.get('name') in ('CartesianProduct', 'CrossJoin'):
+            issues.append({
+                'level': 'high',
+                'msg': f'{section_name}: 笛卡尔积 {op["name"]}({op.get("id","")}) — 建议检查 JOIN 条件'
+            })
+        if op.get('name') == 'CollectLimit':
+            issues.append({
+                'level': 'high',
+                'msg': f'{section_name}: CollectLimit — 全量数据收集，大数据量下 OOM 风险'
+            })
+
+    # 2. Shuffle 次数过多
+    shuffle_ops = [o for o in ops if o.get('name') in SPARK_SHUFFLE_OPS]
+    if len(shuffle_ops) >= 5:
+        issues.append({
+            'level': 'warn',
+            'msg': f'{section_name}: {len(shuffle_ops)} 次 Shuffle — 考虑减少 Stage 数量或调大 shuffle.partitions'
+        })
+
+    # 3. SortMergeJoin 无 hint
+    smj = [o for o in ops if o.get('name') == 'SortMergeJoin']
+    if smj:
+        issues.append({
+            'level': 'warn',
+            'msg': f'{section_name}: {len(smj)} 个 SortMergeJoin — 大数据倾斜可加 /*+ BROADCAST(hash) */'
+        })
+
+    # 4. Exchange 数量
+    exchange_ops = [o for o in ops if o.get('name') == 'Exchange']
+    if len(exchange_ops) >= 3:
+        issues.append({
+            'level': 'warn',
+            'msg': f'{section_name}: {len(exchange_ops)} 次 Exchange — 大量网络传输，考虑缓存中间结果'
+        })
+
+    # 5. 大表扫描无过滤
+    for op in ops:
+        if op.get('name') in SPARK_SCAN_OPS:
+            detail = op.get('detail', '')
+            # 检查是否带了 partition filters / limit
+            has_filter = any(kw in detail.upper() for kw in ['WHERE', 'FILTER', 'PREDICATE', 'PUSHED'])
+            has_limit = 'limit' in detail.lower()
+            if not has_filter and not has_limit:
+                # 只有深度较大的表扫描才标记（避免误报子查询扫描）
+                if op.get('depth', 0) >= 2:
+                    issues.append({
+                        'level': 'warn',
+                        'msg': f'{section_name}: {op["name"]} — 无分区过滤的大表扫描'
+                    })
+
+    # 6. Window 算子
+    window_ops = [o for o in ops if 'Window' in o.get('name', '')]
+    if len(window_ops) >= 2:
+        issues.append({
+            'level': 'warn',
+            'msg': f'{section_name}: 多个 Window 算子 ({len(window_ops)}), 性能开销较大'
+        })
+
+    return issues
+
+
 # ─── 彩色渲染 ───
 
 def render_colored(result):
@@ -371,6 +570,32 @@ def render_colored(result):
             out.append(f"    ├─ {C if 'SCAN' in node_type_name else ''}{node_type_name}({n['id']}){N}{rows_info}")
         out.append('')
 
+    # Spark 详情
+    for sec in result.get('sections', []):
+        out.append(f"{DIM}{'─' * 56}{N}")
+        out.append(f"  {B}{sec['type']}{N}  ({sec['operator_count']} 个算子)")
+        for op in sec.get('operators', [])[:8]:
+            name = op.get('name', '?')
+            oid = op.get('id', '')
+            detail = op.get('detail', '')[:60]
+            # 着色
+            color = ''
+            if name in ('CartesianProduct', 'CrossJoin', 'CollectLimit'):
+                color = R
+            elif name in SPARK_SHUFFLE_OPS:
+                color = Y
+            elif name in SPARK_SCAN_OPS:
+                color = C
+            line = f"    {'  ' * min(op.get('depth', 0), 4)}"
+            if oid:
+                line += f"{color}{name}({oid}){N}"
+            else:
+                line += f"{color}{name}{N}"
+            if detail:
+                line += f" {DIM}{detail}{N}"
+            out.append(line)
+        out.append('')
+
     # 表格 (MySQL)
     for t in result.get('tables', []):
         tc = R if t['type'] == 'ALL' else (Y if t['type'] == 'index' else G)
@@ -419,7 +644,7 @@ if __name__ == '__main__':
   cat plan.txt | python3 parser.py         # 彩色终端输出
   cat plan.txt | python3 parser.py --json  # JSON 输出
 
-支持: Hive / MySQL / StarRocks / Doris
+支持: Hive / MySQL / StarRocks / Doris / Spark SQL
 """)
     else:
         text = sys.stdin.read()
